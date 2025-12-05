@@ -18,7 +18,6 @@ router.get('/track/:orderId', authenticateToken, async (req, res) => {
       return res.status(404).json({ error: 'Order not found' });
     }
 
-    // Get shipment
     const shipmentResult = await db.query(
       'SELECT * FROM shipments WHERE order_id = $1',
       [orderId]
@@ -30,18 +29,58 @@ router.get('/track/:orderId', authenticateToken, async (req, res) => {
 
     const shipment = shipmentResult.rows[0];
 
-    // Get tracking events
-    const eventsResult = await db.query(
-      'SELECT * FROM tracking_events WHERE shipment_id = $1 ORDER BY event_time DESC',
-      [shipment.id]
-    );
-
-    res.json({
-      shipment: {
-        ...shipment,
-        events: eventsResult.rows
+    let events = [];
+    if (
+      shipment.tracking_number &&
+      shipment.carrier && shipment.carrier.toLowerCase().includes('ithink') &&
+      process.env.ITHINK_ACCESS_TOKEN && process.env.ITHINK_SECRET_KEY
+    ) {
+      try {
+        const trackPayload = {
+          data: {
+            awb_number_list: shipment.tracking_number,
+            access_token: process.env.ITHINK_ACCESS_TOKEN,
+            secret_key: process.env.ITHINK_SECRET_KEY
+          }
+        };
+        const resp = await fetch((process.env.ITHINK_API_BASE || 'https://pre-alpha.ithinklogistics.com') + '/api/order/track.json', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(trackPayload)
+        });
+        const data = await resp.json();
+        const shipmentData = data?.data?.ShipmentData?.[0]?.Shipment;
+        if (shipmentData?.Status) {
+          const statusText = shipmentData.Status.Status;
+          const location = shipmentData.Status.StatusLocation;
+          const time = shipmentData.Status.StatusDateTime;
+          await db.query(
+            `INSERT INTO tracking_events (shipment_id, status, location, description)
+             VALUES ($1, $2, $3, $4)`,
+            [shipment.id, statusText || 'Update', location || '', time || '']
+          );
+        }
+        const eventsResult = await db.query(
+          'SELECT * FROM tracking_events WHERE shipment_id = $1 ORDER BY event_time DESC',
+          [shipment.id]
+        );
+        events = eventsResult.rows;
+      } catch (e) {
+        const eventsResult = await db.query(
+          'SELECT * FROM tracking_events WHERE shipment_id = $1 ORDER BY event_time DESC',
+          [shipment.id]
+        );
+        events = eventsResult.rows;
       }
-    });
+    } else {
+      const eventsResult = await db.query(
+        'SELECT * FROM tracking_events WHERE shipment_id = $1 ORDER BY event_time DESC',
+        [shipment.id]
+      );
+      events = eventsResult.rows;
+    }
+
+    res.json({ shipment: { ...shipment, events } });
   } catch (error) {
     console.error('Get tracking error:', error);
     res.status(500).json({ error: 'Failed to get tracking info' });

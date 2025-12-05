@@ -1,8 +1,10 @@
 const express = require('express');
 const router = express.Router();
-const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY);
+const Razorpay = require('razorpay');
+const crypto = require('crypto');
 const db = require('../config/database');
 const { authenticateToken } = require('../middleware/auth');
+
 
 // Create Payment Intent
 router.post('/create-payment-intent', authenticateToken, async (req, res) => {
@@ -25,27 +27,29 @@ router.post('/create-payment-intent', authenticateToken, async (req, res) => {
       return res.status(400).json({ error: 'Order already paid' });
     }
 
-    // Create Stripe Payment Intent
-    const paymentIntent = await stripe.paymentIntents.create({
-      amount: Math.round(order.total * 100), // Convert to cents
-      currency: 'usd',
-      metadata: {
-        orderId: order.id,
-        orderNumber: order.order_number,
-        userId: req.user.id
-      },
-      description: `Order ${order.order_number}`
+    const razorpayClient = new Razorpay({
+      key_id: process.env.RAZORPAY_KEY_ID,
+      key_secret: process.env.RAZORPAY_KEY_SECRET
     });
 
-    // Update order with payment intent ID
+    const rzpOrder = await razorpayClient.orders.create({
+      amount: Math.round(Number(order.total) * 100),
+      currency: 'INR',
+      receipt: order.order_number,
+      notes: {
+        orderId: order.id,
+        userId: req.user.id
+      }
+    });
+
     await db.query(
       'UPDATE orders SET stripe_payment_intent_id = $1 WHERE id = $2',
-      [paymentIntent.id, order.id]
+      [rzpOrder.id, order.id]
     );
 
     res.json({
-      clientSecret: paymentIntent.client_secret,
-      paymentIntentId: paymentIntent.id
+      orderId: rzpOrder.id,
+      keyId: process.env.RAZORPAY_KEY_ID
     });
   } catch (error) {
     console.error('Create payment intent error:', error);
@@ -55,51 +59,36 @@ router.post('/create-payment-intent', authenticateToken, async (req, res) => {
 
 // Webhook for Stripe Events
 router.post('/webhook', express.raw({ type: 'application/json' }), async (req, res) => {
-  const sig = req.headers['stripe-signature'];
-  
-  let event;
+  const signature = req.headers['x-razorpay-signature'];
 
   try {
-    // Verify webhook signature (if webhook secret is configured)
-    if (process.env.STRIPE_WEBHOOK_SECRET) {
-      event = stripe.webhooks.constructEvent(
-        req.body,
-        sig,
-        process.env.STRIPE_WEBHOOK_SECRET
-      );
-    } else {
-      event = JSON.parse(req.body);
+    if (process.env.RAZORPAY_WEBHOOK_SECRET) {
+      const expected = crypto
+        .createHmac('sha256', process.env.RAZORPAY_WEBHOOK_SECRET)
+        .update(req.body)
+        .digest('hex');
+
+      if (expected !== signature) {
+        return res.status(400).send('Invalid signature');
+      }
     }
 
-    // Handle different event types
-    switch (event.type) {
-      case 'payment_intent.succeeded':
-        const paymentIntent = event.data.object;
-        
-        // Update order payment status
-        await db.query(
-          `UPDATE orders 
-           SET payment_status = 'completed', status = 'processing' 
-           WHERE stripe_payment_intent_id = $1`,
-          [paymentIntent.id]
-        );
+    const event = JSON.parse(req.body.toString());
 
-        console.log('✅ Payment succeeded:', paymentIntent.id);
-        break;
-
-      case 'payment_intent.payment_failed':
-        const failedPayment = event.data.object;
-        
-        await db.query(
-          'UPDATE orders SET payment_status = $1 WHERE stripe_payment_intent_id = $2',
-          ['failed', failedPayment.id]
-        );
-
-        console.log('❌ Payment failed:', failedPayment.id);
-        break;
-
-      default:
-        console.log(`Unhandled event type: ${event.type}`);
+    if (event.event === 'payment.captured') {
+      const payment = event.payload.payment.entity;
+      await db.query(
+        `UPDATE orders 
+         SET payment_status = 'completed', status = 'processing' 
+         WHERE stripe_payment_intent_id = $1`,
+        [payment.order_id]
+      );
+    } else if (event.event === 'payment.failed') {
+      const payment = event.payload.payment.entity;
+      await db.query(
+        'UPDATE orders SET payment_status = $1 WHERE stripe_payment_intent_id = $2',
+        ['failed', payment.order_id]
+      );
     }
 
     res.json({ received: true });
@@ -112,9 +101,8 @@ router.post('/webhook', express.raw({ type: 'application/json' }), async (req, r
 // Confirm Payment (manual confirmation for testing)
 router.post('/confirm-payment', authenticateToken, async (req, res) => {
   try {
-    const { orderId, paymentIntentId } = req.body;
+    const { orderId, razorpayOrderId, razorpayPaymentId, razorpaySignature } = req.body;
 
-    // Verify order belongs to user
     const orderResult = await db.query(
       'SELECT * FROM orders WHERE id = $1 AND user_id = $2',
       [orderId, req.user.id]
@@ -124,7 +112,19 @@ router.post('/confirm-payment', authenticateToken, async (req, res) => {
       return res.status(404).json({ error: 'Order not found' });
     }
 
-    // Update order status
+    const digest = crypto
+      .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
+      .update(`${razorpayOrderId}|${razorpayPaymentId}`)
+      .digest('hex');
+
+    if (digest !== razorpaySignature) {
+      await db.query(
+        'UPDATE orders SET payment_status = $1 WHERE id = $2',
+        ['failed', orderId]
+      );
+      return res.status(400).json({ error: 'Invalid payment signature' });
+    }
+
     await db.query(
       `UPDATE orders 
        SET payment_status = 'completed', status = 'processing' 
@@ -132,12 +132,92 @@ router.post('/confirm-payment', authenticateToken, async (req, res) => {
       [orderId]
     );
 
-    // Create initial shipment record
     await db.query(
       `INSERT INTO shipments (order_id, status)
        VALUES ($1, 'preparing')`,
       [orderId]
     );
+
+    const orderItems = await db.query(
+      'SELECT product_name, product_sku, quantity, unit_price FROM order_items WHERE order_id = $1',
+      [orderId]
+    );
+
+    if (process.env.ITHINK_ACCESS_TOKEN && process.env.ITHINK_SECRET_KEY) {
+      const payload = {
+        data: {
+          shipments: [
+            {
+              waybill: '',
+              order: orderResult.rows[0].order_number,
+              sub_order: '',
+              order_date: new Date(orderResult.rows[0].created_at).toLocaleDateString('en-GB'),
+              total_amount: String(orderResult.rows[0].total),
+              name: orderResult.rows[0].shipping_name,
+              company_name: '',
+              add: orderResult.rows[0].shipping_street || '',
+              add2: orderResult.rows[0].shipping_apartment || '',
+              add3: '',
+              pin: orderResult.rows[0].shipping_postal_code || '',
+              city: orderResult.rows[0].shipping_city || '',
+              state: orderResult.rows[0].shipping_state || '',
+              country: orderResult.rows[0].shipping_country || 'India',
+              phone: orderResult.rows[0].shipping_phone || '',
+              alt_phone: '',
+              email: '',
+              is_billing_same_as_shipping: 'yes',
+              products: orderItems.rows.map(i => ({
+                product_name: i.product_name,
+                product_sku: i.product_sku || '',
+                product_quantity: String(i.quantity),
+                product_price: String(i.unit_price),
+                product_tax_rate: '0',
+                product_hsn_code: '',
+                product_discount: '0'
+              })),
+              shipment_length: '0',
+              shipment_width: '0',
+              shipment_height: '0',
+              weight: '0',
+              shipping_charges: '0',
+              giftwrap_charges: '0',
+              transaction_charges: '0',
+              total_discount: '0',
+              first_attemp_discount: '0',
+              cod_amount: '0',
+              payment_mode: 'Pre-paid'
+            }
+          ],
+          pickup_address_id: process.env.ITHINK_PICKUP_ADDRESS_ID || '',
+          access_token: process.env.ITHINK_ACCESS_TOKEN,
+          secret_key: process.env.ITHINK_SECRET_KEY,
+          logistics: '',
+          s_type: 'ground',
+          order_type: ''
+        }
+      };
+
+      try {
+        const resp = await fetch((process.env.ITHINK_API_BASE || 'https://pre-alpha.ithinklogistics.com') + '/api_v3/order/add.json', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await resp.json();
+        const awb = data?.data ? Object.values(data.data)[0]?.awb_no || data.data?.awb_no : undefined;
+        if (awb) {
+          await db.query(
+            `UPDATE shipments SET tracking_number = $1, carrier = $2 WHERE order_id = $3`,
+            [String(awb), 'iThink Logistics', orderId]
+          );
+        }
+      } catch (e) {
+        await db.query(
+          `UPDATE shipments SET notes = $1 WHERE order_id = $2`,
+          ['iThink create error', orderId]
+        );
+      }
+    }
 
     res.json({ message: 'Payment confirmed successfully' });
   } catch (error) {
@@ -149,7 +229,7 @@ router.post('/confirm-payment', authenticateToken, async (req, res) => {
 // Get Payment Config (publishable key for frontend)
 router.get('/config', (req, res) => {
   res.json({
-    publishableKey: process.env.STRIPE_PUBLISHABLE_KEY
+    keyId: process.env.RAZORPAY_KEY_ID
   });
 });
 
